@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QUEST LOOP</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  body { background: #000; color: #fff; padding: 16px; max-width: 720px; margin: 0 auto; }
+  .panel { border: 1px solid #fff; padding: 14px; margin-bottom: 12px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1 1 180px; }
+  button, label.btn {
+    background: #fff; color: #000; border: 1px solid #fff; padding: 8px 12px;
+    font-size: 12px; font-weight: bold; text-transform: uppercase; cursor: pointer;
+  }
+  button.ghost { background: #000; color: #fff; }
+  input[type="file"] { display: none; }
+  input[type="range"] { width: 100%; accent-color: #fff; }
+  .now { display: flex; gap: 12px; align-items: center; margin-top: 12px; }
+  .thumb { width: 56px; height: 56px; border: 1px solid #555; object-fit: cover; background: #111; flex: 0 0 56px; }
+  .meta-title { font-size: 14px; font-weight: bold; word-break: break-word; }
+  .meta-sub { font-size: 12px; color: #aaa; margin-top: 2px; }
+  .list { list-style: none; border-top: 1px solid #333; margin-top: 10px; }
+  .item { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px solid #222; }
+  .item.active { background: #161616; outline: 1px solid #fff; }
+  .item.off { opacity: 0.45; }
+  .item-thumb { width: 36px; height: 36px; border: 1px solid #444; object-fit: cover; background: #111; flex: 0 0 36px; }
+  .item-text { flex: 1; min-width: 0; }
+  .item-name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-artist { font-size: 11px; color: #999; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .note { font-size: 11px; color: #999; margin-top: 8px; }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <div class="row">
+      <label class="btn" for="picker">Select MP3s</label>
+      <input type="file" id="picker" accept="audio/*,.mp3" multiple>
+      <button id="playBtn" type="button">Play</button>
+      <button id="nextBtn" class="ghost" type="button">Skip</button>
+      <button id="allOnBtn" class="ghost" type="button">All On</button>
+      <button id="allOffBtn" class="ghost" type="button">All Off</button>
+    </div>
+
+    <div class="now">
+      <img id="nowThumb" class="thumb" alt="">
+      <div class="grow">
+        <div id="nowTitle" class="meta-title">No track loaded</div>
+        <div id="nowArtist" class="meta-sub">Pick multiple MP3 files to loop start-to-finish</div>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:12px;">
+      <div class="grow">
+        <div class="meta-sub">Volume: <span id="volVal">100%</span></div>
+        <input id="volSlider" type="range" min="0" max="1" step="0.01" value="1">
+      </div>
+      <div class="grow">
+        <div class="meta-sub">Speed + Pitch: <span id="rateVal">1.00x</span></div>
+        <input id="rateSlider" type="range" min="0.5" max="1.75" step="0.01" value="1">
+      </div>
+    </div>
+    <div class="note">Loops entire checked list continuously. Uses embedded ID3 tags/art when present.</div>
+  </div>
+
+  <div class="panel">
+    <div class="meta-sub">Queue (checked = play, unchecked = skip)</div>
+    <ul id="queue" class="list"></ul>
+  </div>
+
+  <audio id="audio" preload="auto"></audio>
+
+<script>
+const picker = document.getElementById('picker');
+const audio = document.getElementById('audio');
+const playBtn = document.getElementById('playBtn');
+const nextBtn = document.getElementById('nextBtn');
+const volSlider = document.getElementById('volSlider');
+const rateSlider = document.getElementById('rateSlider');
+const volVal = document.getElementById('volVal');
+const rateVal = document.getElementById('rateVal');
+const queueEl = document.getElementById('queue');
+const nowThumb = document.getElementById('nowThumb');
+const nowTitle = document.getElementById('nowTitle');
+const nowArtist = document.getElementById('nowArtist');
+
+let tracks = [];
+let currentIdx = -1;
+let shouldPlay = false;
+
+function applyRateAndPitch() {
+  const rate = parseFloat(rateSlider.value);
+  audio.playbackRate = rate;
+  // Disable pitch correction so speed changes also shift pitch (tape/vinyl style).
+  audio.preservesPitch = false;
+  audio.mozPreservesPitch = false;
+  audio.webkitPreservesPitch = false;
+  rateVal.textContent = rate.toFixed(2) + 'x';
+}
+
+function applyVolume() {
+  const v = parseFloat(volSlider.value);
+  audio.volume = v;
+  volVal.textContent = Math.round(v * 100) + '%';
+}
+
+function decodeText(bytes) {
+  if (!bytes || !bytes.length) return '';
+  const enc = bytes[0];
+  const body = bytes.subarray(1);
+  try {
+    if (enc === 0 || enc === 3) return new TextDecoder(enc === 3 ? 'utf-8' : 'latin1').decode(body).replace(/\0+$/g, '');
+    return new TextDecoder('utf-16').decode(body).replace(/\0+$/g, '');
+  } catch { return ''; }
+}
+
+async function readId3(file) {
+  const fallbackTitle = file.name.replace(/\.[^.]+$/, '');
+  const fallback = { title: fallbackTitle, artist: 'Unknown Artist', artUrl: '' };
+  try {
+    const header = new Uint8Array(await file.slice(0, 10).arrayBuffer());
+    if (header[0] !== 73 || header[1] !== 68 || header[2] !== 51) return fallback;
+    const ver = header[3];
+    const size = ((header[6] & 0x7f) << 21) | ((header[7] & 0x7f) << 14) | ((header[8] & 0x7f) << 7) | (header[9] & 0x7f);
+    const buf = new Uint8Array(await file.slice(10, 10 + Math.min(size, 4 * 1024 * 1024)).arrayBuffer());
+    let off = 0, title = '', artist = '', artUrl = '';
+    while (off + 10 < buf.length) {
+      const id = String.fromCharCode(buf[off], buf[off+1], buf[off+2], buf[off+3]);
+      const frameSize = ver === 4
+        ? ((buf[off+4]&0x7f)<<21)|((buf[off+5]&0x7f)<<14)|((buf[off+6]&0x7f)<<7)|(buf[off+7]&0x7f)
+        : (buf[off+4]<<24)|(buf[off+5]<<16)|(buf[off+6]<<8)|buf[off+7];
+      if (frameSize <= 0 || off + 10 + frameSize > buf.length) break;
+      const payload = buf.subarray(off + 10, off + 10 + frameSize);
+      if (id === 'TIT2') title = decodeText(payload).trim();
+      if (id === 'TPE1') artist = decodeText(payload).trim();
+      if (id === 'APIC' && !artUrl) {
+        let p = 1;
+        while (p < payload.length && payload[p] !== 0) p++;
+        p += 2;
+        while (p < payload.length && payload[p] !== 0) p++;
+        p += 1;
+        const img = payload.subarray(p);
+        if (img.length > 32) {
+          artUrl = URL.createObjectURL(new Blob([img], { type: 'image/jpeg' }));
+        }
+      }
+      off += 10 + frameSize;
+    }
+    return { title: title || fallbackTitle, artist: artist || 'Unknown Artist', artUrl };
+  } catch { return fallback; }
+}
+
+function nextEnabledIndex(fromIdx) {
+  if (!tracks.length) return -1;
+  for (let step = 1; step <= tracks.length; step++) {
+    const idx = (fromIdx + step) % tracks.length;
+    if (tracks[idx].enabled) return idx;
+  }
+  return -1;
+}
+
+function renderQueue() {
+  queueEl.innerHTML = '';
+  tracks.forEach((t, i) => {
+    const li = document.createElement('li');
+    li.className = 'item' + (i === currentIdx ? ' active' : '') + (!t.enabled ? ' off' : '');
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = t.enabled;
+    cb.onchange = () => {
+      t.enabled = cb.checked;
+      renderQueue();
+      if (!t.enabled && i === currentIdx) playNext(true);
+    };
+
+    const img = document.createElement('img');
+    img.className = 'item-thumb';
+    if (t.artUrl) img.src = t.artUrl;
+
+    const text = document.createElement('div');
+    text.className = 'item-text';
+    text.innerHTML = `<div class="item-name">${escapeHtml(t.title)}</div><div class="item-artist">${escapeHtml(t.artist)}</div>`;
+
+    const pickBtn = document.createElement('button');
+    pickBtn.type = 'button';
+    pickBtn.className = 'ghost';
+    pickBtn.textContent = 'Play';
+    pickBtn.onclick = () => playTrack(i);
+
+    li.append(cb, img, text, pickBtn);
+    queueEl.appendChild(li);
+  });
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+async function playTrack(idx) {
+  if (idx < 0 || idx >= tracks.length) return;
+  currentIdx = idx;
+  const t = tracks[idx];
+  audio.src = t.url;
+  applyVolume();
+  applyRateAndPitch();
+  nowTitle.textContent = t.title;
+  nowArtist.textContent = t.artist;
+  nowThumb.src = t.artUrl || '';
+  renderQueue();
+  shouldPlay = true;
+  try {
+    await audio.play();
+    playBtn.textContent = 'Pause';
+  } catch {
+    playBtn.textContent = 'Play';
+  }
+}
+
+function playNext(force = false) {
+  const next = nextEnabledIndex(currentIdx);
+  if (next === -1) {
+    audio.pause();
+    shouldPlay = false;
+    playBtn.textContent = 'Play';
+    return;
+  }
+  if (shouldPlay || force) playTrack(next);
+}
+
+picker.onchange = async () => {
+  const files = Array.from(picker.files || []);
+  if (!files.length) return;
+  for (const f of files) {
+    const meta = await readId3(f);
+    tracks.push({
+      url: URL.createObjectURL(f),
+      title: meta.title,
+      artist: meta.artist,
+      artUrl: meta.artUrl,
+      enabled: true
+    });
+  }
+  picker.value = '';
+  renderQueue();
+  if (currentIdx === -1) {
+    const first = nextEnabledIndex(-1);
+    if (first !== -1) playTrack(first);
+  }
+};
+
+playBtn.onclick = async () => {
+  if (!tracks.length) return;
+  if (audio.paused) {
+    if (currentIdx === -1 || !tracks[currentIdx].enabled) {
+      const first = nextEnabledIndex(currentIdx);
+      if (first === -1) return;
+      await playTrack(first);
+    } else {
+      shouldPlay = true;
+      applyVolume();
+      applyRateAndPitch();
+      await audio.play();
+      playBtn.textContent = 'Pause';
+    }
+  } else {
+    shouldPlay = false;
+    audio.pause();
+    playBtn.textContent = 'Play';
+  }
+};
+
+nextBtn.onclick = () => playNext(true);
+document.getElementById('allOnBtn').onclick = () => { tracks.forEach(t => t.enabled = true); renderQueue(); };
+document.getElementById('allOffBtn').onclick = () => { tracks.forEach(t => t.enabled = false); renderQueue(); };
+volSlider.oninput = applyVolume;
+rateSlider.oninput = applyRateAndPitch;
+audio.onended = () => playNext(true);
+audio.onplay = () => { playBtn.textContent = 'Pause'; };
+audio.onpause = () => { playBtn.textContent = 'Play'; };
+</script>
+</body>
+</html>
